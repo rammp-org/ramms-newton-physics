@@ -1,21 +1,22 @@
 """qpos-trace parity harness: plain-MuJoCo `mj_step` vs the Newton worker.
 
-The Milestone B acceptance artifact (plan §5.5): drive the SAME deterministic
-ctrl trajectory through (a) an in-process plain-MuJoCo reference sim and
-(b) a worker subprocess over the real ZMQ deployment path, then compare the
-per-step qpos traces. The worker returns state in the ORIGINAL MJCF layout,
-so the traces are directly comparable index-for-index.
+Drive the SAME deterministic ctrl trajectory through (a) an in-process
+plain-MuJoCo reference sim and (b) a worker subprocess over the real ZMQ
+deployment path, then compare the per-step qpos traces. The worker returns
+state in the ORIGINAL MJCF layout, so the traces are directly comparable
+index-for-index.
 
 Interpretation notes:
 
 - MuJoCo-Warp steps in float32 while plain MuJoCo is float64, so bounded
   drift is expected and grows with trajectory length; the default tolerance
   is calibrated for smooth position-actuated arms, not an ulp-level check.
-- Contact-rich scenes (free objects, self-collision) are chaotic: tiny
-  numeric differences get amplified exponentially at every touch event, and
-  a trace comparison stops being meaningful. Prefer fixed-base,
-  contact-free models for the parity gate; the metrics are still recorded
-  for anything else, but treat the verdict with judgement.
+- Impacts and slipping amplify tiny numeric differences at every touch, so a
+  trace of a tumbling object says little after the first bounce. Resting and
+  holding contacts do compare well; prefer those, or a fixed base, for a gate.
+- Plain MuJoCo is the reference, so look at it first when the two disagree.
+  The gen3's old 0.5 rad "contact mismatch" was the reference rubbing its
+  shoulder on the welded base (see strip_free_joints).
 
 The ctrl trajectory is a per-actuator sine sweep inside each actuator's
 ctrlrange (mid-centered, distinct frequency and phase per actuator), sampled
@@ -75,21 +76,58 @@ def strip_free_joints(xml_text: str) -> tuple[str, int]:
     A floorless model whose root sits on a free joint spends the whole
     parity run in free fall, which turns the comparison chaotic; welding
     the base gives the clean fixed-base experiment. Returns (xml, removed).
+
+    MuJoCo does not collide a body with its parent, except when the parent is
+    fixed to the world. Welding a base therefore switches on contacts between
+    it and the links jointed to it that the robot never had, so each of those
+    pairs gets an <exclude>.
     """
     import xml.etree.ElementTree as ET
 
     root = ET.fromstring(xml_text)
-    removed = 0
+    taken = {el.get("name") for el in root.iter("body")}
+    welded = []
     for body in root.iter("body"):
         for child in list(body):
             if child.tag == "freejoint" or (
                 child.tag == "joint" and child.get("type") == "free"
             ):
                 body.remove(child)
-                removed += 1
-    if removed == 0:
+                welded.append(body)
+    if not welded:
         return xml_text, 0
-    return ET.tostring(root, encoding="unicode"), removed
+
+    def name_of(body) -> str:
+        if not body.get("name"):
+            n = len(taken)
+            while f"parity_body_{n}" in taken:
+                n += 1
+            body.set("name", f"parity_body_{n}")
+            taken.add(body.get("name"))
+        return body.get("name")
+
+    def rigid(body) -> list:
+        """`body` and the bodies fixed to it, with no joint in between."""
+        out = [body]
+        for child in body.findall("body"):
+            if child.find("joint") is None and child.find("freejoint") is None:
+                out += rigid(child)
+        return out
+
+    contact = root.find("contact")
+    if contact is None:
+        contact = ET.SubElement(root, "contact")
+    excluded = {frozenset((el.get("body1"), el.get("body2"))) for el in contact.findall("exclude")}
+    for base in welded:
+        group = rigid(base)
+        links = [c for part in group for c in part.findall("body") if c not in group]
+        for part in group:
+            for link in (piece for c in links for piece in rigid(c)):
+                pair = frozenset((name_of(part), name_of(link)))
+                if pair not in excluded:
+                    excluded.add(pair)
+                    ET.SubElement(contact, "exclude", body1=name_of(part), body2=name_of(link))
+    return ET.tostring(root, encoding="unicode"), len(welded)
 
 
 def disable_contacts(xml_text: str) -> str:
@@ -356,7 +394,6 @@ def run_parity(
     report = {
         "kind": "ramms_newton_qpos_parity",
         "model": mjcf_path.name,
-        "model_path": str(mjcf_path),
         "solver": solver,
         "fix_base": bool(removed_free_joints),
         "removed_free_joints": removed_free_joints,
@@ -364,6 +401,7 @@ def run_parity(
         "timestep": float(ref_model.opt.timestep),
         "sim_seconds": steps * float(ref_model.opt.timestep),
         "model_info": {k: info[k] for k in ("nq", "nv", "nu", "nbody") if k in info},
+        "model_differences": info.get("warnings", []),
         "versions": {
             "mujoco": mujoco.__version__,
             "newton": newton.__version__,
@@ -392,7 +430,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--fix-base",
         action="store_true",
-        help="strip free joints (weld bases) for a fall-free, contact-light run",
+        help="strip free joints: weld bases to the world, for a run without the fall",
     )
     parser.add_argument(
         "--no-contact",

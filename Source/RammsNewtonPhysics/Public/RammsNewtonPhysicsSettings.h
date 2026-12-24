@@ -71,7 +71,7 @@ public:
 	float StepTimeoutSeconds = 2.0f;
 
 	/**
-	 * One-step pipelining (plan §6.8 option 1): the step handler collects the
+	 * One-step pipelining: the step handler collects the
 	 * PREVIOUS step's result (usually already arrived) and immediately sends
 	 * the next request, hiding the worker round-trip behind UE's frame work.
 	 * Writeback is one substep (one model timestep) stale — physically

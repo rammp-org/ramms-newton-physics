@@ -217,6 +217,7 @@ void FRammsNewtonWorkerClient::ParseCapabilities(
 	{
 		(*Cuda)->TryGetBoolField(TEXT("available"), Out.bCudaAvailable);
 		(*Cuda)->TryGetStringField(TEXT("device"), Out.CudaDeviceName);
+		(*Cuda)->TryGetStringField(TEXT("error"), Out.CudaError);
 	}
 	if (!Out.bAvailable && Out.Error.IsEmpty())
 	{

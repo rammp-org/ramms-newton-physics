@@ -24,18 +24,67 @@ def _package_status(module_name: str) -> dict[str, Any]:
     return {"available": True, "version": version, "error": None}
 
 
+def nvidia_gpu() -> tuple[str, str] | None:
+    """Name and driver version of this machine's first NVIDIA GPU, asked of the
+    driver and not of Warp, so that the two can be told apart. None without one."""
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=20,
+        )
+    except Exception:
+        return None
+    line = out.stdout.strip().splitlines()[0] if out.returncode == 0 and out.stdout.strip() else ""
+    name, _, driver = line.rpartition(",")
+    return (name.strip(), driver.strip()) if name else None
+
+
+def explain_no_cuda(
+    gpu: tuple[str, str] | None,
+    warp_version: str,
+    toolkit: tuple[int, int] | None,
+    driver_cuda: tuple[int, int] | None,
+) -> str:
+    """Why Warp has no CUDA device, in words that say what to do about it."""
+    if gpu is None:
+        return "this machine has no NVIDIA GPU (nvidia-smi finds none)"
+    name, driver = gpu
+    if toolkit is None:
+        return f"the installed Warp {warp_version} was built without CUDA, so it cannot use the {name}"
+    text = f"Warp {warp_version} is built for CUDA {toolkit[0]}.{toolkit[1]}"
+    if driver_cuda is not None and driver_cuda[0] < toolkit[0]:
+        return (
+            f"{text}, and NVIDIA driver {driver} only goes up to CUDA {driver_cuda[0]}.{driver_cuda[1]}, "
+            f"so the {name} is not used. Install the versions in Scripts/requirements.txt, or update the driver"
+        )
+    return f"{text} and does not see the {name} (NVIDIA driver {driver})"
+
+
 def _cuda_status() -> dict[str, Any]:
+    none = {"available": False, "device_count": 0, "device": None}
     try:
         import warp as wp
 
         wp.config.quiet = True  # keep the init banner off stdout: --probe must emit exactly one JSON line
         count = wp.get_cuda_device_count()
         if count > 0:
-            device = wp.get_device(f"cuda:0")
+            device = wp.get_device("cuda:0")
             return {"available": True, "device_count": count, "device": device.name}
-        return {"available": False, "device_count": 0, "device": None}
+
+        def version(getter: str) -> tuple[int, int] | None:
+            try:
+                return getattr(wp, getter)()
+            except Exception:  # not in older Warps, or no driver to ask
+                return None
+
+        error = explain_no_cuda(
+            nvidia_gpu(), wp.config.version, version("get_cuda_toolkit_version"), version("get_cuda_driver_version")
+        )
+        return {**none, "error": error}
     except Exception as exc:
-        return {"available": False, "device_count": 0, "device": None, "error": f"{type(exc).__name__}: {exc}"}
+        return {**none, "error": f"{type(exc).__name__}: {exc}"}
 
 
 # Minimal model for the out-of-process canary: importing packages is not

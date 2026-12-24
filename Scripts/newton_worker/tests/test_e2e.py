@@ -4,8 +4,11 @@ serving ZMQ, driven by a REQ client — exactly how the UE plugin will use it.
 This is not just higher-fidelity testing: on Windows, warp's native kernel
 compiler is only reliable in a fresh dedicated process (in-process compiles
 inside pytest crash or silently miscompile), which is the same reason the UE
-integration is subprocess-only. If the engine cannot produce a live
-simulation even in the subprocess, tests skip with the evidence.
+integration is subprocess-only.
+
+Everything here runs once per solver; conftest.py decides which ones. A solver
+that ought to work on this machine and does not is a failure, never a skip: a
+suite that skipped its GPU half used to read "21 passed".
 """
 
 from __future__ import annotations
@@ -38,7 +41,6 @@ PENDULUM_MJCF = """
 </mujoco>
 """
 
-SOLVER = "mujoco" if os.environ.get("RAMMS_NEWTON_GPU_TESTS") == "1" else "mujoco_cpu"
 FIRST_LOAD_TIMEOUT_MS = 300_000  # first load may pay warp kernel compilation
 
 
@@ -53,11 +55,11 @@ class WorkerClient:
         self._next_id = 0
 
     def request(self, op: str, params: dict | None = None, timeout_ms: int | None = None) -> dict:
-        """One REQ/REP exchange. Skips the test if the worker process dies —
-        a crash in warp's native compiler kills the subprocess without a
-        reply, and waiting out the full recv timeout for it helps nobody."""
+        """One REQ/REP exchange. Fails at once if the worker process dies — a
+        crash in warp's native compiler kills the subprocess without a reply,
+        and waiting out the full recv timeout for it helps nobody."""
         if self.process.poll() is not None:
-            pytest.skip(f"worker process died (exit {self.process.returncode}) before '{op}'")
+            pytest.fail(f"worker process died (exit {self.process.returncode}) before '{op}'")
         self._next_id += 1
         self.socket.send(
             protocol.encode(
@@ -72,12 +74,12 @@ class WorkerClient:
                 assert reply["id"] == self._next_id
                 return reply
             if self.process.poll() is not None:
-                pytest.skip(
+                pytest.fail(
                     f"worker process crashed during '{op}' (exit {self.process.returncode}) "
-                    "— warp native-compiler instability"
+                    "— warp's native compiler?"
                 )
             if time.monotonic() > deadline:
-                pytest.skip(f"worker did not reply to '{op}' within the timeout")
+                pytest.fail(f"worker did not reply to '{op}' within the timeout")
 
     def close(self):
         self.socket.close(linger=0)
@@ -113,7 +115,7 @@ def worker():
     threading.Thread(target=watch_ready, daemon=True).start()
     if not ready.wait(timeout=60) or process.poll() is not None:
         process.kill()
-        pytest.skip("worker subprocess failed to become READY")
+        pytest.fail("worker subprocess failed to become READY")
 
     client = WorkerClient(endpoint, process)
     yield client
@@ -121,7 +123,7 @@ def worker():
     try:
         if process.poll() is None:
             client.request("shutdown", timeout_ms=5000)
-    except BaseException:  # request() skips via pytest.Skipped (a BaseException)
+    except BaseException:  # request() fails via pytest's Failed (a BaseException)
         pass
     client.close()
     try:
@@ -131,22 +133,19 @@ def worker():
 
 
 @pytest.fixture(scope="module")
-def loaded(worker):
-    """Load the pendulum once; skip the module if the engine is unusable here."""
+def loaded(worker, solver):
+    """The pendulum, loaded and shown to move."""
     reply = worker.request("hello", {"protocol": protocol.PROTOCOL_VERSION})
     assert reply["ok"]
-    if SOLVER not in reply["result"]["solvers"]:
-        pytest.skip(f"solver '{SOLVER}' not available: {reply['result']}")
+    assert solver in reply["result"]["solvers"], reply["result"]["cuda"].get("error") or reply["result"]
 
-    reply = worker.request("load_model", {"mjcf_xml": PENDULUM_MJCF, "solver": SOLVER})
-    if not reply["ok"]:
-        pytest.skip(f"engine failed to load in subprocess: {reply['error']}")
+    reply = worker.request("load_model", {"mjcf_xml": PENDULUM_MJCF, "solver": solver})
+    assert reply["ok"], reply["error"]
     info = reply["result"]
 
-    # Liveness: a miscompiled engine yields a frozen sim. Skip, don't fail.
+    # A miscompiled engine loads, steps and never moves.
     state = worker.request("step", {"ctrl": [0.3], "nsteps": 50})["result"]
-    if state["qpos"][0] == 0.0 and state["qvel"][0] == 0.0:
-        pytest.skip("engine produced a dead simulation (warp toolchain miscompile)")
+    assert state["qpos"][0] != 0.0 or state["qvel"][0] != 0.0, "a frozen simulation (miscompiled kernels?)"
     reset = worker.request("reset")
     assert reset["ok"] and reset["result"]["step_count"] == 0
     return worker, info
@@ -202,12 +201,12 @@ def test_mocap_on_mocapless_model_is_step_failed(loaded):
     assert not reply["ok"] and reply["error"]["code"] == protocol.ERR_STEP_FAILED
 
 
-def test_bad_mjcf_is_load_failed_and_recoverable(loaded):
+def test_bad_mjcf_is_load_failed_and_recoverable(loaded, solver):
     worker, _ = loaded
     reply = worker.request("load_model", {"mjcf_xml": "<mujoco><worldbody><body>"})
     assert not reply["ok"] and reply["error"]["code"] == protocol.ERR_LOAD_FAILED
     # The worker must survive a failed load and accept a good one afterwards.
-    reply = worker.request("load_model", {"mjcf_xml": PENDULUM_MJCF, "solver": SOLVER})
+    reply = worker.request("load_model", {"mjcf_xml": PENDULUM_MJCF, "solver": solver})
     assert reply["ok"], reply
 
 

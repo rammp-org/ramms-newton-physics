@@ -11,14 +11,15 @@
 
 #include "RammsNewtonSolverComponent.generated.h"
 
+class FRammsNewtonModelGuard;
 class FRammsNewtonWorkerClient;
 class UMjPhysicsEngine;
 struct mjModel_;
 struct mjData_;
 
 /**
- * Swaps URLab's mj_step for Newton stepping (plan §5.3, "Newton steps,
- * MuJoCo renders/senses").
+ * Swaps URLab's mj_step for Newton stepping: Newton steps, MuJoCo renders and
+ * senses.
  *
  * Place on any actor in a level with an AAMjManager. When active it:
  *  1. serializes the manager's compiled model (mj_saveXMLString + VFS
@@ -33,6 +34,14 @@ struct mjData_;
  * step, and the component fully deactivates on the game thread with a
  * warning. Newton being unavailable on this machine just means the
  * component stays inactive — URLab runs stock.
+ *
+ * The worker is sent controls and mocap poses, nothing else, so a robot that
+ * is braked, stopped or torque-limited by editing the MuJoCo model (every
+ * RAMMS robot base) is not one it can simulate. The component compares the
+ * model with what the worker was given, before activating and before every
+ * step, and leaves or returns the simulation to MuJoCo on the first edit; the
+ * status text says which. While a force is applied to a body (a mouse drag),
+ * MuJoCo steps and Newton resumes afterwards.
  *
  * Mutually exclusive with URLab replay and Direct/Puppet step modes (all
  * share the single CustomStepHandler slot).
@@ -70,7 +79,8 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Newton")
 	void DeactivateNewtonSolver();
 
-	/** True while the CustomStepHandler is installed and healthy. */
+	/** True while Newton computes the steps: not while loading, after a failure or
+	 *  a hand-back, or for as long as a body is being pushed. */
 	UFUNCTION(BlueprintPure, Category = "Newton")
 	bool IsNewtonStepping() const;
 
@@ -83,7 +93,7 @@ public:
 	/**
 	 * Serialize the engine's compiled scene plus its VFS blobs — the exact
 	 * payload the worker's load_model expects, and the scene-export artifact
-	 * for headless training (plan §5.4). Also used by the editor module
+	 * for headless training. Also used by the editor module
 	 * (validate / export actions).
 	 *
 	 * Sourced from UMjPhysicsEngine::BuildCompiledScene, which is the same
@@ -115,6 +125,14 @@ protected:
 		float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
 private:
+	/** SerializeCompiledModel, also telling OutGuard what the worker will hold. */
+	static bool SerializeCompiledModel(
+		UMjPhysicsEngine*			  Engine,
+		FString&					  OutXml,
+		TMap<FString, TArray<uint8>>& OutAssets,
+		FString&					  OutError,
+		FRammsNewtonModelGuard*		  OutGuard);
+
 	UMjPhysicsEngine* FindEngine() const;
 	void			  BeginBind(UMjPhysicsEngine* Engine);
 	/** Both take the model the worker actually loaded. Re-reading
@@ -124,6 +142,8 @@ private:
 	void FinishInstall(UMjPhysicsEngine* Engine, mjModel_* BoundModel);
 	void UninstallHandler();
 	void SetStatus(const FString& InStatus);
+	/** Stop for good, say why on screen and in the log, and keep Reason as the status. */
+	void StopWithReason(const FString& Reason);
 
 	/**
 	 * Push the engine's current qpos/qvel/act/time into the worker
@@ -169,6 +189,20 @@ private:
 
 	/** Set by the step handler (physics thread) on any failure; serviced in Tick. */
 	std::atomic<bool> bStepFailed{ false };
+
+	/** The model as the worker was given it. Set by BeginBind, before a handler
+	 *  that reads it is installed. */
+	TSharedPtr<FRammsNewtonModelGuard, ESPMode::ThreadSafe> Guard;
+
+	/** With bStepFailed: not a failure, but an edit Newton would not have seen.
+	 *  The status text names it. */
+	std::atomic<bool> bHandedBack{ false };
+
+	/** A body is being pushed and MuJoCo is stepping until it no longer is. */
+	std::atomic<bool> bSteppingForPush{ false };
+
+	/** Physics thread: the raised noslip pass has been mentioned. */
+	bool bNoSlipMentioned = false;
 
 	/** Forward d->mocap_* each step; auto-disabled if the worker rejects it. */
 	std::atomic<bool> bForwardMocap{ true };

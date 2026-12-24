@@ -1,0 +1,27 @@
+<!-- Two meshes dropped 4 cm onto a mesh table. Each has a visual mesh over its
+     collision one, as Unreal's props do, and no <inertial>. The bottle's is
+     hollow: a concave mesh is one the two importers weigh differently. -->
+<mujoco model="resting">
+  <option timestep="0.002" integrator="implicitfast"/>
+  <asset>
+    <mesh name="block" file="block.obj"/>
+    <mesh name="bottle" file="bottle.obj"/>
+    <mesh name="cup" file="cup.obj"/>
+    <mesh name="table" file="block.obj" scale="8 8 1"/>
+  </asset>
+  <worldbody>
+    <body name="table">
+      <geom type="mesh" mesh="table"/>
+    </body>
+    <body name="block_body" pos="0.15 0 0.1">
+      <freejoint name="block_free"/>
+      <geom type="mesh" mesh="block" contype="0" conaffinity="0" group="2"/>
+      <geom type="mesh" mesh="block"/>
+    </body>
+    <body name="bottle_body" pos="-0.15 0.02 0.1">
+      <freejoint name="bottle_free"/>
+      <geom type="mesh" mesh="cup" pos="0.004 0 0.03" contype="0" conaffinity="0" group="2"/>
+      <geom type="mesh" mesh="bottle"/>
+    </body>
+  </worldbody>
+</mujoco>

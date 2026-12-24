@@ -1,182 +1,94 @@
-# RAMMS Newton worker
+# The Newton worker
 
-Out-of-process [Newton](https://github.com/newton-physics/newton) simulation
-server for the RammsNewtonPhysics plugin. The UE side ships a compiled MJCF
-scene here and forwards per-step `ctrl`/mocap; the worker steps Newton
-(`SolverMuJoCo`, i.e. MuJoCo-Warp on GPU, or plain MuJoCo on CPU) and returns
-`qpos`/`qvel`/`act` in the **original MJCF's ordering and names**, so the UE
-side can write them straight back into URLab's `mjData`.
+A Python process that runs [Newton](https://github.com/newton-physics/newton) for the RammsNewtonPhysics plugin. It is
+sent a compiled MuJoCo scene once, then controls and mocap poses for every step, and answers with `qpos`, `qvel` and
+`act` in the **original MJCF's order**, so that the plugin can write them straight into URLab's `mjData`.
 
-## Setup
+Setting it up is in the [plugin's README](../README.md#setting-it-up).
 
-```powershell
-cd Plugins/RammsNewtonPhysics/Scripts
-python -m venv .venv
-.venv/Scripts/python -m pip install -e "../ThirdParty/newton[sim]" trimesh pyzmq pytest msgpack
-```
-
-`trimesh` is required to load MJCF mesh assets (STL); it lives in newton's
-`importers` extra, but installing that whole extra drags in packages whose
-paths exceed Windows' MAX_PATH — install `trimesh` alone instead.
-
-## Usage
+## Commands
 
 ```powershell
-# Capability probe: one JSON line on stdout, exit 0 (availability is in the payload)
+# What is installed and which solvers can run: one line of JSON, always exit 0
 .venv/Scripts/python -m newton_worker --probe
 
-# Canary: load+step a tiny model in a THROWAWAY SUBPROCESS; JSON verdict.
-# This is the real availability check — package imports succeeding does not
-# prove the native toolchain can compile kernels without crashing. The
-# canary also verifies LIVENESS (gravity must move the rod): a loaded-but-
-# frozen sim (miscompile signature) reports ok=false, not ok=true.
-.venv/Scripts/python -m newton_worker canary --solver mujoco
+# Loads and steps a small model in a process of its own. Packages that import are not proof that kernels compile, and
+# a model that loads and never moves (a miscompile) counts as a failure.
+.venv/Scripts/python -m newton_worker canary --solver mujoco        # or mujoco_cpu
 
-# Serve (what the UE plugin spawns); prints "READY <endpoint>" when bound
+# What the plugin starts; prints "READY <endpoint>" once it listens
 .venv/Scripts/python -m newton_worker serve --endpoint tcp://127.0.0.1:5580
 
-# qpos-trace parity (Milestone B acceptance artifact): same ctrl trajectory
-# through plain mj_step and the worker; JSON report + verdict.
-.venv/Scripts/python -m newton_worker parity --mjcf <model.xml> --solver mujoco_cpu `
-    --steps 2000 --fix-base --no-contact --out parity_artifacts/<name>.json
+# The same controls through plain MuJoCo and through the worker, compared step by step
+.venv/Scripts/python -m newton_worker parity --mjcf <model.xml> --solver mujoco --fix-base --out <report.json>
 ```
 
-`parity` options: `--fix-base` strips free joints (a floorless free-base
-robot spends the run in free fall); `--no-contact` disables contacts on both
-sides (pure articulated-dynamics parity — contact-set translation currently
-differs, see below); the ctrl sweep ramps in over 0.5 s because a step input
-slams stiff servos into force saturation where tiny model differences
-amplify chaotically. Recorded artifacts live in `parity_artifacts/`.
+Two solvers: `mujoco` is MuJoCo Warp on the GPU, `mujoco_cpu` is MuJoCo itself run by Newton's solver class.
 
-Protocol: ZMQ REQ/REP, msgpack (JSON accepted; replies mirror the request
-codec). Ops: `hello`, `load_model`, `step`, `reset`, `set_state`,
-`shutdown`. See `newton_worker/protocol.py`.
+`parity` drives every actuator through a sine sweep that ramps in over 0.5 s. `--fix-base` welds a free base to the
+world, for a robot without a floor, and excludes contacts between that base and the links jointed to it: MuJoCo does not
+collide a body with its parent unless the parent is fixed, so without the excludes a welded arm rubs on its own base, in
+plain MuJoCo. `--no-contact` switches contacts off on both sides. A report also lists what Newton's copy of the model
+has different (`model_differences`).
 
 ## Tests
 
 ```powershell
-.venv/Scripts/python -m pytest newton_worker/tests -q          # CPU solver
-$env:RAMMS_NEWTON_GPU_TESTS = "1"; ...                          # + CUDA solver
+.venv/Scripts/python -m pytest newton_worker/tests -q
 ```
 
-Engine behavior is tested **end-to-end through a worker subprocess**
-(`test_e2e.py`) — never in-process (see below). Engine tests skip, with the
-evidence, when the environment cannot produce a live simulation.
+Everything that runs the engine goes through a worker process, once per solver. `mujoco` is tested wherever the machine
+has an NVIDIA GPU, whether or not Warp can use it: an environment whose Warp is too new for the driver fails, with the
+reason. `RAMMS_NEWTON_GPU_TESTS=0` leaves the GPU out on purpose, `=1` demands it.
 
-## Design notes
+## Results
 
-- **The engine only ever runs in a dedicated subprocess.** warp's native
-  kernel compiler has been observed (Windows, warp 1.16.0 & 1.17.0.dev,
-  driver 596.36 / CUDA 13.2 driver, RTX 4090) to intermittently hard-crash
-  (`access violation` in `wp_compile_cpp` / `wp_cuda_compile_program`) or —
-  worse — silently miscompile, yielding a frozen simulation. In-process use
-  inside UE or pytest is therefore off the table by design, and liveness
-  (does gravity move anything?) must be verified after load, not assumed.
-- **SolverMuJoCo re-exports the model.** Its internal `mj_model` is a fresh
-  re-export of the Newton model: element names get prefixed
-  (`hinge` → `<model>_worldbody_<body>_hinge`), actuator names are dropped,
-  and extra elements (e.g. mocap bodies for fixed roots) may appear. The
-  worker compiles the *original* XML with plain MuJoCo as a reference model
-  and maps qpos/qvel indices and names back to it (`_build_interchange_map`),
-  keeping the wire contract in original-MJCF terms. Actuator `ctrl` order is
-  original-MJCF order by construction (`add_mjcf(ctrl_direct=True)`).
-  Unnamed original joints (the re-export names them `..._joint_<i>`) map
-  positionally, validated by requiring every *named* joint to map
-  order-preservingly.
-- **`read_state` must branch on the solver flavor.** With
-  `use_mujoco_cpu=True`, SolverMuJoCo still *creates* `mjw_data` but steps
-  plain `mj_data`, leaving the warp copy frozen at the initial state —
-  reading whichever exists silently returns a dead sim. `_live_mjw_data()`
-  mirrors the solver's own `self.mj_data if use_mujoco_cpu else mjw_data`
-  branching. (This bug shipped undetected because the original dev machine
-  could never run the CPU e2e liveness tests.)
-- **`load` pre-warms the kernels.** The first `solver.step` of a new model
-  JIT-compiles and loads its warp kernels (minutes cold, tens of seconds
-  warm) — that must happen inside `load_model`'s generous timeout, not on
-  the first `step` RPC (the UE side allows ~2 s per step and treats a
-  timeout as a worker failure). `load` steps once and rebuilds; kernels stay
-  cached in-process, so the rebuild costs one model build, not a recompile.
-- `ramms_newton_worker.py` (JSON-over-stdio) is the previous-generation
-  worker; it is retired by this package and kept only until the UE side
-  switches over.
+Threadripper 9960X, RTX 5090, driver 576.88, the versions in `requirements.txt`, 24 December 2026. Reports are in
+`parity_artifacts/`; the figure is the largest difference of any joint at any step, over 4 s.
 
-## Parity findings (2026-08-06, Threadripper 9960X / RTX 5090)
+| Model | `mujoco_cpu` | `mujoco` |
+| --- | --- | --- |
+| Pendulum | 0.0006 | 0.0006 |
+| Gen3 arm with 2F-85 gripper, base fixed | 0.00006 | 0.0001 |
+| The same, contacts off | 0.00006 | 0.0001 |
 
-Recorded in `parity_artifacts/`; versions inside each JSON.
+In radians. The pendulum's difference is its integrator: the fixture leaves it at MuJoCo's default, Euler, and Newton
+takes `implicitfast`; the report says so. The arm's two rows are the same because its sweep touches nothing.
 
-- **Pendulum**: PASS on both solvers, max |dqpos| ≈ 6e-4 over 4 s (the
-  residual is the re-export forcing `implicitfast` where the original used
-  Euler, plus f32 vs f64).
-- **gen3_2f85 fixed-base, contacts disabled**: PASS, max |dqpos| ≈ 1e-4 over
-  4 s on both `mujoco_cpu` and CUDA (pinned env: newton 1.5.0rc2 /
-  mujoco-warp 3.11) — articulated dynamics translate essentially exactly
-  after the model fixes below.
-- **gen3_2f85 fixed-base, contacts on**: FAILS at ~0.5 rad. CPU and GPU
-  metrics are bit-for-bit similar, so the gap is Newton's **contact-model
-  translation**, not a solver: the re-export rewrites collision filtering
-  (nexclude 6 → 84, contype/conaffinity reworked, condim histogram halved).
-  Upstream issue to file; grasping parity (Milestone E) depends on it.
+Contacts are compared by objects at rest. `test_parity.py` drops a block and a tall bottle on a table and requires them
+to land within 2 mm of where MuJoCo puts them, upright and still. In RAMMS's grasp scene, seven props end within 0.07 mm
+of MuJoCo on the CPU and 0.9 mm on the GPU.
 
-Model/import fixes that fell out of the parity runs:
+## How it works, and why
 
-- **`solreflimit="0.005"` (single value)**: plain MuJoCo pads to
-  `[0.005, 1]`; newton's importer produced the invalid `[0.005, 0]`
-  (upstream bug worth filing). Our gen3 MJCFs now write the explicit
-  two-value form.
-- **`2f85_base_mount` had no explicit `<inertial>`**: MuJoCo derives 0.150 kg
-  from all geoms (visual + collision), newton from a different subset
-  (0.070 kg). The MJCFs now author the inertial explicitly with MuJoCo's
-  computed values. Lesson: **author explicit inertials for every body** that
-  more than one importer will consume.
-- **sm_120 (RTX 5090 / Blackwell) GPU mesh CCD crash**: mujoco-warp
-  3.10.0.3's `ccd_kernel` (mesh pairs) faults with CUDA error 700 on
-  sm_120 — deterministic, survives cache clears, stack-size bumps, and
-  `use_mujoco_contacts=True` (CCD grid sizing runs at init regardless).
-  **Fixed in mujoco-warp 3.11.0** — the vendored newton was bumped to
-  v1.5.0rc2 (2026-08-06) for exactly this; upstream report still worth
-  filing for 3.10.x users.
+- **Newton writes its own model.** `SolverMuJoCo` imports the MJCF, then builds a new MuJoCo model from what it
+  imported: names get a prefix, actuators lose theirs, mocap bodies can be added. The worker compiles the original with
+  plain MuJoCo as well and maps joints and mocap bodies back to it by name (`_build_interchange_map`). Controls are in
+  the original order by construction (`ctrl_direct=True`).
+- **What the import reads differently is filled in first**, in `NewtonSim.load`:
+  - *Masses.* A body without an `<inertial>` is weighed from its meshes. MuJoCo's default overcounts a concave mesh,
+    Newton does not; in the grasp scene that made eight bodies lighter, one by 65 %. MuJoCo's figures are written into
+    the XML. (They are the consistent ones, not the right ones: `inertia="exact"` on a mesh makes MuJoCo measure it.)
+  - *Contacts.* `enable_multiccd` (Newton's default is one contact point per pair of meshes, and objects crept),
+    `rigid_gap` 0 (its default is 10 cm), and `mesh_maxhullvert` -1 (its default trims every hull to 64 points, after
+    which a round bottle's base is no longer flat and the bottle tips over).
+  - *Shortened `solref` and `solimp`.* MuJoCo writes `solimp="0.98 0.999"` and fills in the rest; Newton takes the rest
+    as 0, and MuJoCo Warp then divides by it (`normalize_sol_shorthand`).
+- **What still differs is reported** (`fidelity.py`), as `load_model`'s warnings.
+- **On the CPU, MuJoCo's mid-phase is off.** Newton rewrites the bodies' inertia frames after compiling, and the
+  mid-phase's boxes are in those frames: a cupboard fell through the floor.
+- **The GPU step is recorded once and replayed** as a CUDA graph. Launching the kernels one by one from Python takes
+  about 10 ms for a model of any size.
+- **The first load compiles kernels**, which takes minutes once per model and version. It is done inside `load_model`,
+  whose time limit allows for it, and not in the first `step`.
+- **Reading the state depends on the solver.** With `use_mujoco_cpu=True` the solver also makes the GPU's arrays, and
+  never steps them (`_live_mjw_data`).
 
-## Known issue on the previous dev machine (updated 2026-08-05): hardware, not warp
+The protocol is ZeroMQ REQ/REP with msgpack or JSON: [`protocol.py`](newton_worker/protocol.py).
 
-warp kernel compilation crashes on this machine, but the 2026-08-05
-investigation ruled software out and confirmed **machine-level hardware
-instability** (i9-14900K, Raptor Lake):
+## Worth reporting upstream
 
-- Crashes reproduce across warp 1.16.0 stable and 1.17.0.dev, newton 1.2.0.dev
-  and 1.4.0, freshly downloaded binaries, cleared kernel caches, PCH on/off,
-  CPU (LLVM) and CUDA (NVRTC) compile paths, and E-core-only CPU affinity.
-- Fault signatures vary *randomly between identical runs*: `0xC0000005`
-  access violations at random/NULL addresses, `0xC0000409` fail-fast,
-  `0xC000001D` illegal instruction. A deterministic software bug does not do
-  this.
-- The Windows Application event log shows the same fault trio killing
-  unrelated system processes (SearchIndexer, svchost/wuauserv, TiWorker,
-  wmiprvse, PhoneExperienceHost, Corsair tooling) — 193 app crashes on
-  2026-08-04 alone, with prior spikes on 07-16/07-25/07-31. Crash rate spikes
-  under sustained compile load.
-- CPU is an **i9-14900K on microcode 0x12B** — the fix that *stops further*
-  Raptor Lake voltage degradation but cannot repair silicon that already
-  degraded. The symptom set here (random faults in clang-class compile
-  workloads, occasional silent miscompiles) is the classic degraded-chip
-  signature. Remedies, in order: disable XMP and run MemTest86 to exclude
-  DDR5 instability first; apply the "Intel Default Settings" BIOS profile;
-  if it persists, Intel RMA (13th/14th-gen boxed CPUs carry an extended
-  5-year warranty for exactly this defect).
-- Light native work is fine: plain MuJoCo steps 10k times with correct
-  physics every run, and tiny warp kernels compile reliably **with PCH on**.
-  One prior good run of the full stack produced correct physics (actuator
-  tracking within 2% of the plain-MuJoCo baseline), so the pipeline itself
-  is sound — Newton dev/validation should happen on a healthy (e.g. Linux)
-  node until this box is fixed.
-
-Two real software findings from the same investigation:
-
-- **warp 1.16's no-PCH CPU path is broken independently of the hardware**:
-  with `use_precompiled_headers = False` even the tiny-kernel compile fails
-  deterministically (NULL access violation, 3/3). Keep PCH at warp's default;
-  `RAMMS_NEWTON_WARP_PCH=0` exists in `sim.py` only as an escape hatch.
-- **PCH temp-file cleanup can hit `PermissionError`** on
-  `%TEMP%\wp_pch_*\...pch.tmp` (transient lock, antivirus-scan shaped). It
-  was fatal-to-load in several runs here; a Defender exclusion for `%TEMP%`
-  warp dirs or the warp cache may help, and it is worth mentioning in any
-  upstream warp issue.
+- newton: a partial `solimp` is passed on unpadded; a single-value `solreflimit` becomes `[t, 0]`.
+- newton: `SolverMuJoCo` rewrites `body_ipos` and `body_iquat` in a compiled `mjModel` without rebuilding its bounding
+  volumes, so the CPU solver misses contacts.
+- mujoco-warp: overflowing the constraint buffers is an illegal memory access, not an error.

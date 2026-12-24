@@ -57,6 +57,10 @@ struct RAMMSNEWTONPHYSICS_API FRammsNewtonCapabilities
 	UPROPERTY(BlueprintReadOnly, Category = "Newton")
 	FString CudaDeviceName;
 
+	/** Why bCudaAvailable is false, a driver too old for the installed Warp for one. */
+	UPROPERTY(BlueprintReadOnly, Category = "Newton")
+	FString CudaError;
+
 	/** Wire names of usable solvers ("mujoco", "mujoco_cpu"). */
 	UPROPERTY(BlueprintReadOnly, Category = "Newton")
 	TArray<FString> Solvers;

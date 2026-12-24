@@ -75,7 +75,10 @@ void URammsNewtonPhysicsSubsystem::StoreCapabilities(const FRammsNewtonCapabilit
 		InCapabilities.bAvailable ? TEXT("AVAILABLE") : TEXT("unavailable"),
 		*InCapabilities.NewtonVersion,
 		InCapabilities.bCudaAvailable ? TEXT("yes: ") : TEXT("no"),
-		InCapabilities.bCudaAvailable ? *InCapabilities.CudaDeviceName : TEXT(""),
+		InCapabilities.bCudaAvailable ? *InCapabilities.CudaDeviceName
+			: InCapabilities.CudaError.IsEmpty()
+			? TEXT("")
+			: *FString::Printf(TEXT(", %s"), *InCapabilities.CudaError),
 		InCapabilities.Error.IsEmpty()
 			? TEXT("")
 			: *FString::Printf(TEXT(", error: %s"), *InCapabilities.Error));

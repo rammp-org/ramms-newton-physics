@@ -1,5 +1,6 @@
 """Dispatch + transport tests against a fake sim (no newton required)."""
 
+import socket
 import threading
 
 import pytest
@@ -127,9 +128,11 @@ def test_zmq_transport_roundtrip():
     port_holder = {}
 
     # Bind on a random port in the server thread's place: pick it here, serve there.
-    probe_socket = ctx.socket(zmq.REP)
-    port = probe_socket.bind_to_random_port("tcp://127.0.0.1")
-    probe_socket.close(linger=0)
+    # (A plain socket: ZeroMQ closes its own in the background, and the port was
+    # sometimes still taken when the server asked for it.)
+    with socket.socket() as probe_socket:
+        probe_socket.bind(("127.0.0.1", 0))
+        port = probe_socket.getsockname()[1]
     endpoint = f"tcp://127.0.0.1:{port}"
     port_holder["endpoint"] = endpoint
 
