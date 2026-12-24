@@ -1,6 +1,6 @@
 // Copyright RAMMP. All Rights Reserved.
 
-// Editor actions for the Newton backend (plan §5.5 Milestone D, first cut):
+// Editor actions for the Newton backend:
 //   Tools ▸ RAMMS Newton ▸
 //     Probe Newton Availability   — async env probe, result as a toast
 //     Validate Scene Under Newton — dry-run worker load of the compiled model
@@ -64,9 +64,9 @@ namespace
 						FString::Printf(
 							TEXT("Newton available — newton %s, python %s, CUDA %s, solvers: %s"),
 							*Caps.NewtonVersion, *Caps.PythonVersion,
-							Caps.bCudaAvailable ? *Caps.CudaDeviceName : TEXT("no"),
+							Caps.bCudaAvailable ? *Caps.CudaDeviceName : *FString::Printf(TEXT("no (%s)"), *Caps.CudaError),
 							*FString::Join(Caps.Solvers, TEXT(", "))),
-						true);
+						true, Caps.bCudaAvailable ? 8.0f : 15.0f);
 				}
 				else
 				{

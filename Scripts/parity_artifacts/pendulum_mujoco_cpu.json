@@ -1,7 +1,6 @@
 {
   "kind": "ramms_newton_qpos_parity",
   "model": "pendulum.xml",
-  "model_path": "C:\\Users\\waemf\\data\\ramms\\Plugins\\RammsNewtonPhysics\\Scripts\\newton_worker\\tests\\fixtures\\pendulum.xml",
   "solver": "mujoco_cpu",
   "fix_base": false,
   "removed_free_joints": 0,
@@ -14,22 +13,25 @@
     "nu": 1,
     "nbody": 2
   },
+  "model_differences": [
+    "options: integrator Euler -> implicitfast"
+  ],
   "versions": {
     "mujoco": "3.11.0",
     "newton": "1.5.0rc2",
-    "warp": "1.16.0",
+    "warp": "1.17.0",
     "python": "3.12.10"
   },
   "tolerance": 0.1,
   "metrics": {
     "steps": 2000,
     "nq": 1,
-    "max_abs_error": 0.0005834720225776635,
-    "final_max_abs_error": 0.0002492010093497754,
-    "rmse": 0.00023058827084184317,
+    "max_abs_error": 0.0005834720242603453,
+    "final_max_abs_error": 0.00024920101952663476,
+    "rmse": 0.00023058828331266288,
     "worst_dof": 0,
     "per_dof_max_error": [
-      0.0005834720225776635
+      0.0005834720242603453
     ]
   },
   "passed": true

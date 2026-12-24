@@ -20,10 +20,22 @@ static TAutoConsoleVariable<int32> CVarNewtonDumpShippedScene(
 		TEXT("Saved/NewtonExport/ before loading. Off by default; turn on to diff ")
 			TEXT("against URLab's own Saved/URLab/scene_compiled.xml."),
 	ECVF_Default);
+#include "RammsNewtonModelGuard.h"
 #include "RammsNewtonPhysicsSettings.h"
 #include "RammsNewtonWorkerClient.h"
 
 #include <mujoco/mujoco.h>
+
+namespace
+{
+	FString HandBackReason(const FString& Edit)
+	{
+		return FString::Printf(
+			TEXT("Left to MuJoCo: the running model was changed (%s). RAMMS's brakes, stops and torque limits ")
+				TEXT("work that way, and Newton would not see it"),
+			*Edit);
+	}
+} // namespace
 
 URammsNewtonSolverComponent::URammsNewtonSolverComponent()
 {
@@ -50,6 +62,7 @@ void URammsNewtonSolverComponent::ActivateNewtonSolver()
 {
 	bWantActive = true;
 	bStepFailed.store(false);
+	bHandedBack.store(false);
 	SetStatus(TEXT("Waiting for a compiled MuJoCo model"));
 }
 
@@ -74,13 +87,27 @@ void URammsNewtonSolverComponent::DeactivateNewtonSolver()
 	InstallGeneration.fetch_add(1);
 	ResyncState = MakeShared<FResyncState, ESPMode::ThreadSafe>();
 	bPendingStepHadMocap = false;
+	bSteppingForPush.store(false);
 	AchievedHz.store(0.0f);
 	SetStatus(TEXT("Inactive (URLab stepping locally)"));
 }
 
+void URammsNewtonSolverComponent::StopWithReason(const FString& Reason)
+{
+	DeactivateNewtonSolver();
+	// After the deactivation, whose own status says only that it happened.
+	SetStatus(Reason);
+	UE_LOG(LogRammsNewton, Warning, TEXT("[NewtonSolver] %s"), *Reason);
+	if (GEngine)
+	{
+		GEngine->AddOnScreenDebugMessage(
+			reinterpret_cast<uint64>(this), 15.0f, FColor::Orange, FString::Printf(TEXT("Newton: %s"), *Reason));
+	}
+}
+
 bool URammsNewtonSolverComponent::IsNewtonStepping() const
 {
-	return bHandlerInstalled && !bStepFailed.load();
+	return bHandlerInstalled && !bStepFailed.load() && !bSteppingForPush.load();
 }
 
 FString URammsNewtonSolverComponent::GetStatusText() const
@@ -119,21 +146,13 @@ void URammsNewtonSolverComponent::TickComponent(
 	}
 
 	// Handler-reported failure or a dead worker → return stepping to URLab.
+	// Stay deactivated; the user can retry via ActivateNewtonSolver().
 	if (bHandlerInstalled && (bStepFailed.load() || !Client.IsValid() || !Client->IsWorkerProcessAlive()))
 	{
-		UE_LOG(LogRammsNewton, Warning,
-			TEXT("[NewtonSolver] Newton stepping failed — falling back to local mj_step. %s"),
-			*GetStatusText());
-		const bool bWasWanted = bWantActive;
-		DeactivateNewtonSolver();
-		// Stay deactivated; the user can retry via ActivateNewtonSolver().
-		bWantActive = false;
-		if (bWasWanted && GEngine)
-		{
-			GEngine->AddOnScreenDebugMessage(
-				reinterpret_cast<uint64>(this), 10.0f, FColor::Orange,
-				TEXT("Newton solver failed — URLab resumed local MuJoCo stepping"));
-		}
+		const FString Reason = bStepFailed.load() ? GetStatusText() : FString(TEXT("the worker process is gone"));
+		StopWithReason(bHandedBack.load()
+				? Reason
+				: FString::Printf(TEXT("Newton stopped and MuJoCo took over: %s"), *Reason));
 		return;
 	}
 
@@ -318,6 +337,13 @@ namespace
 bool URammsNewtonSolverComponent::SerializeCompiledModel(
 	UMjPhysicsEngine* Engine, FString& OutXml, TMap<FString, TArray<uint8>>& OutAssets, FString& OutError)
 {
+	return SerializeCompiledModel(Engine, OutXml, OutAssets, OutError, nullptr);
+}
+
+bool URammsNewtonSolverComponent::SerializeCompiledModel(
+	UMjPhysicsEngine* Engine, FString& OutXml, TMap<FString, TArray<uint8>>& OutAssets, FString& OutError,
+	FRammsNewtonModelGuard* OutGuard)
+{
 	// Beta removed the engine's raw mjSpec accessor and its ActiveAssetPaths
 	// list. BuildCompiledScene replaces both, and is the same source the bridge
 	// handshake's `mjcf_compiled` comes from, so the worker now receives exactly
@@ -421,9 +447,30 @@ bool URammsNewtonSolverComponent::SerializeCompiledModel(
 			mj_deleteSpec(Spec);
 		};
 
-		// Compiled purely to satisfy the writer; the model itself is discarded.
+		// The manager's <option> overrides are written onto the compiled model
+		// and are not in the text it was compiled from, so take the options from
+		// the model that is running: a scene whose manager sets its own gravity
+		// or solver would otherwise step differently in the worker. Except the
+		// noslip pass, which RAMMS raises and lowers while running.
+		{
+			FScopeLock Lock(&Engine->CallbackMutex);
+			if (const mjModel* Running = Engine->GetModel())
+			{
+				const int	 NoSlipIterations = Spec->option.noslip_iterations;
+				const mjtNum NoSlipTolerance = Spec->option.noslip_tolerance;
+				Spec->option = Running->opt;
+				Spec->option.noslip_iterations = NoSlipIterations;
+				Spec->option.noslip_tolerance = NoSlipTolerance;
+			}
+		}
+
+		// Compiled to satisfy the writer, and for the guard to remember.
 		if (mjModel* Compiled = mj_compile(Spec, &Vfs))
 		{
+			if (OutGuard)
+			{
+				OutGuard->Capture(Compiled);
+			}
 			mj_deleteModel(Compiled);
 		}
 		else
@@ -467,10 +514,26 @@ void URammsNewtonSolverComponent::BeginBind(UMjPhysicsEngine* Engine)
 	FString						 Xml;
 	TMap<FString, TArray<uint8>> Assets;
 	FString						 Error;
-	if (!SerializeCompiledModel(Engine, Xml, Assets, Error))
+	Guard = MakeShared<FRammsNewtonModelGuard, ESPMode::ThreadSafe>();
+	if (!SerializeCompiledModel(Engine, Xml, Assets, Error, Guard.Get()))
 	{
 		SetStatus(FString::Printf(TEXT("Model serialization failed: %s"), *Error));
 		bWantActive = false;
+		return;
+	}
+
+	// A robot already held or limited is known not to be one for Newton before
+	// a worker is started for it. The step handler keeps asking.
+	{
+		FScopeLock Lock(&Engine->CallbackMutex);
+		if (Engine->GetModel() == Model)
+		{
+			Error = Guard->FindEdit(Model, Engine->GetData());
+		}
+	}
+	if (!Error.IsEmpty())
+	{
+		StopWithReason(HandBackReason(Error));
 		return;
 	}
 
@@ -550,13 +613,13 @@ void URammsNewtonSolverComponent::BeginBind(UMjPhysicsEngine* Engine)
 					{
 						UE_LOG(LogRammsNewton, Warning,
 							TEXT("[NewtonSolver] Solver '%s' unavailable (%s) — using mujoco_cpu"),
-							*Solver, *Caps.Error);
+							*Solver, *Caps.CudaError);
 						Solver = TEXT("mujoco_cpu");
 					}
 					else
 					{
 						BindError = FString::Printf(
-							TEXT("solver '%s' unavailable: %s"), *Solver, *Caps.Error);
+							TEXT("solver '%s' unavailable: %s"), *Solver, Caps.Error.IsEmpty() ? *Caps.CudaError : *Caps.Error);
 						break;
 					}
 				}
@@ -564,6 +627,12 @@ void URammsNewtonSolverComponent::BeginBind(UMjPhysicsEngine* Engine)
 				if (!LocalClient->LoadModel(Xml, Assets, Solver, Info, BindError))
 				{
 					break;
+				}
+
+				for (const FString& Difference : Info.Warnings)
+				{
+					UE_LOG(LogRammsNewton, Warning,
+						TEXT("[NewtonSolver] Newton's copy of the model differs, %s"), *Difference);
 				}
 
 				if (Info.Nq != ModelNq || Info.Nv != ModelNv || Info.Nu != ModelNu)
@@ -959,6 +1028,9 @@ void URammsNewtonSolverComponent::FinishInstall(UMjPhysicsEngine* Engine, mjMode
 	BoundEngine = Engine;
 	ExpectedModel.store(BoundModel);
 	bStepFailed.store(false);
+	bHandedBack.store(false);
+	bSteppingForPush.store(false);
+	bNoSlipMentioned = false;
 	bForwardMocap.store(true);
 	// A fresh object, not a reset of the old one: see the member's note --
 	// a retire still in flight from the previous installation holds the old
@@ -983,7 +1055,7 @@ void URammsNewtonSolverComponent::FinishInstall(UMjPhysicsEngine* Engine, mjMode
 	// call back into Set/ClearCustomStepHandler (self-deadlock) — failures
 	// raise bStepFailed and Tick services them on the game thread.
 	//
-	// Pipelined mode (§6.8 option 1): each invocation first collects the
+	// Pipelined mode: each invocation first collects the
 	// PREVIOUS step's reply (usually already arrived — the worker computed it
 	// during UE's frame) and writes it back, then sends the next request with
 	// the CURRENT ctrl/mocap. The written-back state is one model timestep
@@ -1063,6 +1135,46 @@ void URammsNewtonSolverComponent::FinishInstall(UMjPhysicsEngine* Engine, mjMode
 						}
 					}
 				}
+			}
+
+			// Has anything braked, stopped or limited the robot since the last
+			// step? The pre-step callbacks that do have just run, so taking the
+			// step here in MuJoCo is what lets the brake act in time; the game
+			// thread then retires the handler.
+			if (Model == ExpectedModel.load() && !bStepFailed.load())
+			{
+				const FString Edit = Guard->FindEdit(Model, Data);
+				if (!Edit.IsEmpty())
+				{
+					SetStatus(HandBackReason(Edit));
+					bHandedBack.store(true);
+					bStepFailed.store(true);
+				}
+				else if (!bNoSlipMentioned && Guard->NoSlipRaised(Model))
+				{
+					bNoSlipMentioned = true;
+					UE_LOG(LogRammsNewton, Warning,
+						TEXT("[NewtonSolver] The scene asks for MuJoCo's noslip pass, which Newton does not have: ")
+							TEXT("what is parked or held may creep"));
+				}
+			}
+
+			// Nor is the worker sent the forces applied to bodies and joints.
+			// Those come and go (a mouse drag, a shove), so MuJoCo takes the
+			// steps that have one and the worker is brought up to date after.
+			if (FRammsNewtonModelGuard::HasAppliedForce(Model, Data))
+			{
+				if (!bStepFailed.load() && !bSteppingForPush.exchange(true))
+				{
+					SetStatus(TEXT("A body is being pushed: MuJoCo steps until it no longer is"));
+				}
+				mj_step(Model, Data);
+				ResyncState->LastSteppedTime.store(Data->time);
+				return Advanced();
+			}
+			if (bSteppingForPush.exchange(false))
+			{
+				RaiseResync(EResyncRequest::SetState);
 			}
 
 			if (Model != ExpectedModel.load() || bStepFailed.load() || !Client.IsValid()

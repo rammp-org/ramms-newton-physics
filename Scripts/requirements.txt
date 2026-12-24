@@ -1,0 +1,24 @@
+# The Newton worker's environment, at the versions it is tested with.
+#
+#   python -m venv .venv
+#   .venv/Scripts/python -m pip install -r requirements.txt     (Windows)
+#   .venv/bin/python     -m pip install -r requirements.txt     (Linux, macOS)
+
+newton==1.5.0rc2
+
+# Newton 1.5 asks for MuJoCo 3.11, the version URLab compiles against.
+mujoco==3.11.0
+mujoco-warp==3.11.0
+
+# The last Warp built for CUDA 12. From 1.18 on it is built for CUDA 13 and
+# finds no GPU under an NVIDIA driver older than R580; Newton itself only asks
+# for "1.16 or newer", so an unpinned install picks one of those.
+warp-lang==1.17.0
+
+# Mesh loading. Newton's own "importers" extra also brings packages whose paths
+# are too long for Windows.
+trimesh>=4.6.8
+
+pyzmq>=25
+msgpack>=1.0
+pytest>=8

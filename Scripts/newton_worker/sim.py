@@ -13,8 +13,11 @@ semantics, and state is read back from the solver's internal mj(w)_data — so
 the UE side can write qpos/qvel straight into URLab's mjData with no DOF
 remapping.
 
-Reset semantics in v1 are a full model rebuild (correct and simple); cheap
-in-place reset/set_state lands with the lifecycle milestone.
+Newton does not step the model it is given but one it writes from it, so
+`load` compiles the original with plain MuJoCo as well, fills in what Newton's
+importer reads differently, and reports what still differs (fidelity.py).
+
+A reset is a full model rebuild.
 """
 
 from __future__ import annotations
@@ -27,6 +30,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from .fidelity import compare_models
 
 log = logging.getLogger(__name__)
 
@@ -83,6 +88,59 @@ def normalize_sol_shorthand(mjcf_xml: str) -> str:
     return ET.tostring(root, encoding="unicode")
 
 
+def author_inertials(mjcf_xml: str, ref_model) -> str:
+    """Give every moving body the mass, centre and inertia MuJoCo computed.
+
+    A body without an <inertial> gets its mass from its geoms, and the two
+    importers do not agree on what a mesh weighs. MuJoCo's default overcounts
+    the volume of a concave one (its "legacy" mesh inertia); Newton measures
+    it exactly. In the grasp scene that made eight bodies lighter under
+    Newton, the table by more than half, and a bottle fall over that stands
+    under MuJoCo. MuJoCo's numbers are the ones the rest of the simulation
+    runs on, so those are written into the XML.
+
+    Returns the XML unchanged when its bodies cannot be paired with the
+    compiled model's (an <attach>, <include> or <replicate> that adds bodies
+    of its own); the difference then shows up in `load_model`'s warnings.
+    """
+    import xml.etree.ElementTree as ET
+
+    import mujoco
+
+    root = ET.fromstring(mjcf_xml)
+    worldbody = root.findall("worldbody")
+    # Body ids are handed out depth first, in document order.
+    bodies = [el for world in worldbody for el in world.iter("body")]
+    if len(bodies) + 1 != int(ref_model.nbody):
+        return mjcf_xml
+    for i, el in enumerate(bodies, start=1):
+        if (mujoco.mj_id2name(ref_model, mujoco.mjtObj.mjOBJ_BODY, i) or "") != el.get("name", ""):
+            return mjcf_xml
+
+    def numbers(values) -> str:
+        return " ".join(repr(float(v)) for v in values)
+
+    for i, el in enumerate(bodies, start=1):
+        if not ref_model.body_mass[i] > 0:
+            continue
+        for old in el.findall("inertial"):
+            el.remove(old)
+        el.insert(
+            0,
+            ET.Element(
+                "inertial",
+                pos=numbers(ref_model.body_ipos[i]),
+                quat=numbers(ref_model.body_iquat[i]),
+                mass=repr(float(ref_model.body_mass[i])),
+                diaginertia=numbers(ref_model.body_inertia[i]),
+            ),
+        )
+    for compiler in root.findall("compiler"):
+        # "true" would have both importers go back to the geoms.
+        compiler.attrib.pop("inertiafromgeom", None)
+    return ET.tostring(root, encoding="unicode")
+
+
 class SimError(Exception):
     pass
 
@@ -98,6 +156,7 @@ class NewtonSim:
         self.step_count = 0
         self._step_graph = None
         self._graph_capture_failed = False
+        self.warnings: list[str] = []
 
     # ------------------------------------------------------------------ load
 
@@ -123,28 +182,55 @@ class NewtonSim:
         import newton  # deferred: heavy, and probe must work without it
 
         if solver == SOLVER_MUJOCO and wp.get_cuda_device_count() == 0:
-            raise SimError("solver 'mujoco' requires a CUDA device; use 'mujoco_cpu'")
+            from .probe import capabilities
+
+            raise SimError(
+                "solver 'mujoco' needs a CUDA device; use 'mujoco_cpu'. "
+                + str(capabilities()["cuda"].get("error") or "")
+            )
 
         self.close()
 
         # Materialize the scene where MuJoCo's compiler can resolve relative
-        # asset references from the XML.
+        # asset references from the XML. The original is what the wire contract
+        # is written against; Newton is handed a copy with the gaps its importer
+        # falls into filled in.
         self._scene_dir = tempfile.mkdtemp(prefix="ramms_newton_scene_")
-        scene_path = Path(self._scene_dir) / "scene.xml"
-        scene_path.write_text(normalize_sol_shorthand(mjcf_xml), encoding="utf-8")
+        original_path = Path(self._scene_dir) / "scene.xml"
+        scene_path = Path(self._scene_dir) / "scene_newton.xml"
         for rel_path, data in (assets or {}).items():
             asset_path = Path(self._scene_dir) / rel_path
             if not asset_path.resolve().is_relative_to(Path(self._scene_dir).resolve()):
                 raise SimError(f"asset path escapes scene dir: {rel_path}")
             asset_path.parent.mkdir(parents=True, exist_ok=True)
             asset_path.write_bytes(data)
+        original_path.write_text(mjcf_xml, encoding="utf-8")
+
+        import mujoco
+
+        try:
+            self.ref_model = mujoco.MjModel.from_xml_path(str(original_path))
+            newton_xml = author_inertials(normalize_sol_shorthand(mjcf_xml), self.ref_model)
+        except Exception as exc:
+            raise SimError(f"model load failed: {type(exc).__name__}: {exc}") from exc
+        scene_path.write_text(newton_xml, encoding="utf-8")
 
         device = "cpu" if solver == SOLVER_MUJOCO_CPU else None
         options = dict(solver_options or {})
+        # Newton's default is one contact point per pair of meshes, and a
+        # single point cannot hold a flat face still: objects at rest crept
+        # sideways at 0.5 to 1.5 mm/s. MuJoCo makes several by default.
+        options.setdefault("enable_multiccd", True)
         try:
             with wp.ScopedDevice(device):
                 builder = newton.ModelBuilder()
-                builder.add_mjcf(str(scene_path), ctrl_direct=True)
+                # Newton starts looking for contacts 10 cm before two shapes
+                # meet unless the MJCF says otherwise. MuJoCo's default is 0.
+                builder.rigid_gap = 0.0
+                # And it trims every mesh to a hull of 64 points for contacts,
+                # MuJoCo to none. A round bottle's base is not flat after that:
+                # it lands on one point and tips over.
+                builder.add_mjcf(str(scene_path), ctrl_direct=True, mesh_maxhullvert=-1)
                 self.model = builder.finalize()
                 if solver == SOLVER_MUJOCO:
                     # mujoco-warp sizes its constraint/contact buffers from
@@ -183,6 +269,16 @@ class NewtonSim:
                     use_mujoco_cpu=(solver == SOLVER_MUJOCO_CPU),
                     **options,
                 )
+                if solver == SOLVER_MUJOCO_CPU:
+                    # Newton rewrites each body's inertia frame in the compiled
+                    # model, and may turn it another way. MuJoCo has the bounds
+                    # of a body's geoms in that frame, so its mid-phase then
+                    # looks in the wrong place and drops contacts: a cupboard
+                    # fell through the floor. Without the mid-phase every pair
+                    # of geoms is tried.
+                    self.solver.mj_model.opt.disableflags |= int(
+                        mujoco.mjtDisableBit.mjDSBL_MIDPHASE
+                    )
                 self.state_0 = self.model.state()
                 self.state_1 = self.model.state()
                 self.control = self.model.control()
@@ -196,7 +292,10 @@ class NewtonSim:
             raise SimError(f"model load failed: {type(exc).__name__}: {exc}") from exc
 
         self._ensure_ctrl_array(wp)
-        self._build_interchange_map(str(scene_path))
+        self._build_interchange_map()
+        self.warnings = compare_models(self.ref_model, self.solver.mj_model, self._joint_map)
+        for line in self.warnings if _warmup else ():
+            log.warning("Newton's copy of the model differs, %s", line)
 
         self.solver_name = solver
         # Original MJCF timestep, not the re-export's: this dt is what we
@@ -234,19 +333,19 @@ class NewtonSim:
 
     # ------------------------------------------------- interchange mapping
 
-    def _build_interchange_map(self, scene_path: str) -> None:
+    def _build_interchange_map(self) -> None:
         """Map the solver's internal MuJoCo model back onto the ORIGINAL MJCF.
 
         SolverMuJoCo does not keep the input model: it re-exports the Newton
         model to a fresh MuJoCo spec, which prefixes element names (e.g.
         joint 'hinge' -> 'model_worldbody_pole_hinge'), drops actuator names,
         and may reorder/augment elements. The wire contract with the UE side
-        is the ORIGINAL MJCF's qpos/qvel layout and names, so we compile the
-        original XML with plain MuJoCo as the reference and build index maps.
+        is the ORIGINAL MJCF's qpos/qvel layout and names, so `load` compiles
+        the original XML with plain MuJoCo as the reference (`ref_model`) and
+        this builds index maps from it.
         """
         import mujoco
 
-        self.ref_model = mujoco.MjModel.from_xml_path(scene_path)
         ref = self.ref_model
         sol = self.solver.mj_model
 
@@ -300,6 +399,8 @@ class NewtonSim:
                 )
             for ri in range(int(ref.njnt)):
                 mapping.setdefault(ri, ri)
+
+        self._joint_map = mapping
 
         # nq per joint type (free, ball, slide, hinge) / nv per joint type
         QSIZE = {0: 7, 1: 4, 2: 1, 3: 1}
@@ -397,7 +498,7 @@ class NewtonSim:
             "nmocap": int(ref.nmocap),
             "joint_names": names(mujoco.mjtObj.mjOBJ_JOINT, ref.njnt),
             "actuator_names": names(mujoco.mjtObj.mjOBJ_ACTUATOR, ref.nu),
-            "warnings": [],
+            "warnings": list(self.warnings),
         }
 
     # ------------------------------------------------------------------ step
